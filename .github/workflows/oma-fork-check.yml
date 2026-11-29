@@ -1,0 +1,76 @@
+name: oma-fork-check
+run-name: "fork check ${{ github.ref_name }}"
+# Fork-only pre-check: push a branch check/<anything> whose root file .oma-check names one Lean file
+# (proofs/<id>.lean, reductions/<id>.R<n>.lean or statements/<id>.lean). Runs the same tools/check.sh as upstream CI.
+on:
+  push:
+    branches: ["check/**"]
+permissions:
+  contents: read
+concurrency:
+  group: oma-fork-check-${{ github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ELAN_HOME: /mnt/oma/elan
+      OMA_FC: /mnt/oma/fc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            tools
+            data
+            reductions
+            statements
+            proofs
+      - name: Target
+        id: t
+        run: |
+          F="$(head -1 .oma-check | tr -d '[:space:]')"
+          printf '%s' "$F" | grep -Eq "^(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean$" || { echo "bad target: $F"; exit 1; }
+          [ -f "$F" ] || { echo "missing $F"; exit 1; }
+          echo "file=$F" >> "$GITHUB_OUTPUT"
+      - name: Lint
+        run: python3 -I tools/lint.py "${{ steps.t.outputs.file }}" data/catalog.json | python3 -I -c 'import json,sys;d=json.load(sys.stdin);print("lint ok" if d["ok"] else "LINT ERRORS: "+"; ".join(d["errors"]))'
+      - name: Pinned formal-conjectures
+        id: fc
+        run: |
+          sudo mkdir -p /mnt/oma && sudo chown "$(id -u):$(id -g)" /mnt/oma
+          C=$(python3 -I -c 'import json;print(json.load(open("data/catalog.json"))["meta"]["upstreamCommit"])')
+          echo "commit=$C" >> "$GITHUB_OUTPUT"
+          git init -q "$OMA_FC" && cd "$OMA_FC"
+          git remote add origin https://github.com/google-deepmind/formal-conjectures
+          git fetch -q --depth 1 origin "$C" && git checkout -q FETCH_HEAD
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /mnt/oma/elan
+            /mnt/oma/fc/.lake
+          key: fork-lean-v1-${{ steps.fc.outputs.commit }}
+      - name: Lean toolchain and Mathlib cache
+        run: |
+          echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+          if [ ! -x "$ELAN_HOME/bin/lake" ]; then
+            curl -sSfL --retry 3 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+            sh /tmp/elan-init.sh -y --default-toolchain none
+          fi
+          cd "$OMA_FC" && "$ELAN_HOME/bin/lake" exe cache get
+      - name: Compile and audit axioms
+        run: tools/check.sh "${{ steps.t.outputs.file }}" verdict.json || true
+      - name: Verdict
+        if: ${{ !cancelled() }}
+        run: |
+          [ -f verdict.json ] || { echo "no verdict"; exit 1; }
+          python3 -I -c 'import json;d=json.load(open("verdict.json"));print(d["verdict"].upper(), "-", d["reason"]);print(d.get("log","")[-4000:])' | tee verdict.txt
+          grep -q '^ACCEPTED' verdict.txt
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: verdict
+          path: |
+            verdict.json
+            verdict.txt
